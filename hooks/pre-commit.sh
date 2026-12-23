@@ -1,26 +1,41 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-if ! command -v jq >/dev/null 2>&1; then
-  echo "pre-commit.sh: jq is required but not installed" >&2
-  exit 1
-fi
+for tool in jq python3; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "pre-commit.sh: $tool is required but not installed" >&2
+    exit 1
+  fi
+done
 
 # Read stdin JSON
 INPUT=$(cat)
 
-# Extract command
-COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
-if [ -z "$COMMAND" ]; then exit 0; fi
+# Skip the parser for the many commands that cannot be a commit
+case "$INPUT" in
+  *git*commit*) ;;
+  *) exit 0 ;;
+esac
 
-# Only handle git commit
-if ! echo "$COMMAND" | grep -qE '^git commit'; then exit 0; fi
+if ! CALLS=$(echo "$INPUT" | python3 "$(dirname "$0")/git-calls.py" commit); then
+  echo "pre-commit.sh: could not read the command, so the commit was not checked" >&2
+  exit 1
+fi
+if [ -z "$CALLS" ]; then exit 0; fi
+
+while IFS= read -r CALL; do
+
+DIR=$(echo "$CALL" | jq -r '.dir // empty')
 
 # Branch check — use override for testing, otherwise detect
 if [ -n "${HOOK_BRANCH_OVERRIDE:-}" ]; then
   BRANCH="$HOOK_BRANCH_OVERRIDE"
+elif [ -z "$DIR" ]; then
+  echo "Commit blocked: can't tell which repo this commits to. Use a literal path: git -C /path/to/repo commit" >&2
+  exit 2
 else
-  BRANCH=$(git branch --show-current 2>/dev/null || echo "")
+  BRANCH=$(echo "$CALL" | jq -r '.branch // empty')
+  [ -z "$BRANCH" ] && BRANCH=$(git -C "$DIR" branch --show-current 2>/dev/null || echo "")
 fi
 
 if [ "$BRANCH" = "main" ] || [ "$BRANCH" = "master" ]; then
@@ -28,24 +43,9 @@ if [ "$BRANCH" = "main" ] || [ "$BRANCH" = "master" ]; then
   exit 2
 fi
 
-# Extract -m value — handle both -m 'msg' and -m "msg" and multiple -m flags
-# Conservative: if no -m flag present, pass through
-if ! echo "$COMMAND" | grep -qE "\-m[[:space:]]"; then exit 0; fi
-
-# Extract all -m values (concatenate with newline, as git does)
-MSG=""
-while IFS= read -r part; do
-  [ -n "$part" ] && MSG="${MSG}${MSG:+
-}${part}"
-done < <(
-  echo "$COMMAND" | grep -oE "\-m[[:space:]]+'[^']*'" | sed "s/^-m[[:space:]]*//" | tr -d "'"
-  echo "$COMMAND" | grep -oE '\-m[[:space:]]+"[^"]*"' | sed 's/^-m[[:space:]]*//' | tr -d '"'
-)
-
-if [ -z "$MSG" ]; then exit 0; fi  # couldn't parse -> conservative
-
-# Subject = first line only
-SUBJECT="${MSG%%$'\n'*}"
+SUBJECT=$(echo "$CALL" | jq -r '.subject // empty')
+# No -m, or text only the shell can work out -> conservative, pass through
+if [ -z "$SUBJECT" ]; then continue; fi
 
 # Length check
 if [ "${#SUBJECT}" -gt 50 ]; then
@@ -73,8 +73,10 @@ if [ "$ALLOWED" -eq 0 ]; then
   fi
 fi
 
+done <<< "$CALLS"
+
 # Co-Authored-By advisory (non-blocking)
-if ! echo "$COMMAND" | grep -q "Co-Authored-By"; then
+if ! echo "$INPUT" | grep -q "Co-Authored-By"; then
   printf '{"hookSpecificOutput":{"additionalContext":"Advisory: commit message is missing a Co-Authored-By line. Consider adding one (e.g., Co-Authored-By: claude-sonnet-4-6 <noreply@anthropic.com>)."}}\n'
 fi
 
