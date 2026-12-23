@@ -12,6 +12,7 @@ CLAUDE_SETTINGS_FRAGMENT="$HOOKS_DIR/../claude/hooks/settings-fragment.json"
 
 PASS=0
 FAIL=0
+ERRORS_FILE=$(mktemp)
 
 pass() {
   echo "PASS: $1"
@@ -27,14 +28,15 @@ fail() {
 # Run a hook script, capturing stdout and exit code.
 # Uses `set -uo pipefail` (no -e) so non-zero exit codes from scripts are captured
 # cleanly rather than aborting the test runner.
-# Sets globals: OUTPUT, EXIT_CODE
+# Sets globals: OUTPUT, ERRORS (stderr), EXIT_CODE
 # Optional extra args after input are passed as env vars via `env` (e.g. HOOK_BRANCH_OVERRIDE=main)
 run_hook() {
   local script="$1"
   local input="$2"
   shift 2
   EXIT_CODE=0
-  OUTPUT=$(echo "$input" | env "$@" bash "$script" 2>/dev/null) || EXIT_CODE=$?
+  OUTPUT=$(echo "$input" | env "$@" bash "$script" 2>"$ERRORS_FILE") || EXIT_CODE=$?
+  ERRORS=$(cat "$ERRORS_FILE")
 }
 
 # ---------------------------------------------------------------------------
@@ -176,7 +178,7 @@ _pp_make_python_project() {
   # real project dirs (recetario, arguiano) — fixtures need one too.
   if command -v asdf >/dev/null 2>&1; then
     local py_version
-    py_version=$(asdf list python 2>/dev/null | tail -n1 | tr -d ' ')
+    py_version=$(asdf list python 2>/dev/null | tail -n1 | tr -d ' *')
     [ -n "$py_version" ] && printf 'python %s\n' "$py_version" > "$dir/.tool-versions"
   fi
 }
@@ -199,11 +201,11 @@ _pp_make_python_project "$PP_FAIL_DIR" $'def test_broken():\n    assert False'
 INPUT=$(jq -n --arg cmd "git push origin main" --arg cwd "$PP_FAIL_DIR" \
   '{"tool_input": {"command": $cmd}, "cwd": $cwd}')
 run_hook "$PRE_PUSH" "$INPUT"
-if [ "$EXIT_CODE" -eq 2 ] && echo "$OUTPUT" | grep -qi "fail"; then
+if [ "$EXIT_CODE" -eq 2 ] && echo "$ERRORS" | grep -q "test_broken"; then
   pass "pre-push: failing pytest suite -> exit 2 with failure output"
 else
   fail "pre-push: failing pytest suite -> exit 2 with failure output" \
-    "exit=$EXIT_CODE output=$(echo "$OUTPUT" | head -3)"
+    "exit=$EXIT_CODE stderr=$(echo "$ERRORS" | head -3)"
 fi
 
 # Test 14: git push in a directory with no recognized test runner -> exit 0 (can't enforce)
@@ -230,6 +232,114 @@ else
     "exit=$EXIT_CODE output='$OUTPUT'"
 fi
 
+# Every way of writing a push must reach the gate, in the repo it pushes from.
+# expect_push <exit code> <description> <command> [cwd]
+expect_push() {
+  local expected="$1" name="$2" cmd="$3" cwd="${4:-$PP_NONE_DIR}"
+  INPUT=$(jq -n --arg cmd "$cmd" --arg cwd "$cwd" '{"tool_input": {"command": $cmd}, "cwd": $cwd}')
+  run_hook "$PRE_PUSH" "$INPUT"
+  if [ "$EXIT_CODE" -eq "$expected" ]; then
+    pass "pre-push: $name -> exit $expected"
+  else
+    fail "pre-push: $name -> exit $expected" "got exit $EXIT_CODE stderr=$(echo "$ERRORS" | head -3)"
+  fi
+}
+
+F="$PP_FAIL_DIR"
+expect_push 2 "git -C <path> push" "git -C $F push origin main"
+expect_push 2 "git -C with a quoted path" "git -C \"$F\" push"
+expect_push 2 "git -C with a relative path" "git -C failing push" "$PP_TMPDIR_BASE"
+expect_push 2 "git -c option before push" "git -c push.default=current push" "$F"
+expect_push 2 "rtk git push" "rtk git push" "$F"
+expect_push 2 "env assignment before git" "GIT_SSH_COMMAND='ssh -v' git push" "$F"
+expect_push 2 "push after &&" "git status && git push" "$F"
+expect_push 2 "push on a later line" $'git status\ngit push' "$F"
+expect_push 2 "push after a semicolon" "git status; git push" "$F"
+expect_push 2 "cd then push" "cd $F && git push"
+expect_push 2 "subshell cd then push" "(cd $F && git push)"
+expect_push 0 "cd inside a subshell does not leak" "(cd $F); git push"
+expect_push 2 "path in a variable set by the command" "D=$PP_TMPDIR_BASE; git -C \$D/failing push"
+expect_push 2 "push with redirect and pipe" "git -C $F push 2>&1 | tail -1"
+expect_push 2 "push inside an if" "if true; then git -C $F push; fi"
+expect_push 2 "push in a bash heredoc" $'bash <<\'E\'\nset -e\ngit -C '"$F"$' push\nE'
+expect_push 2 "push in a piped bash heredoc" $'bash <<E | tail -3\ngit -C '"$F"$' push\nE'
+expect_push 2 "push after a heredoc written to a file" $'cat <<E > notes && git -C '"$F"$' push\nit\'s text\nE'
+expect_push 2 "push with its output captured" "out=\$(git -C $F push 2>&1); echo \$out"
+expect_push 2 "push captured inside double quotes" "echo \"result: \$(cd $F && git push)\""
+expect_push 2 "push in bash -c" "bash -c 'git -C $F push'"
+expect_push 2 "second repo fails" "git -C $PP_PASS_DIR push && git -C $F push"
+expect_push 0 "git -C to a passing repo from a failing one" "git -C $PP_PASS_DIR push" "$F"
+expect_push 0 "push only mentioned in quotes" "echo 'run; git push' && git log --grep 'git push'" "$F"
+expect_push 0 "push only mentioned in a comment" $'git status # then\n# git push' "$F"
+expect_push 0 "push only written to a file" $'cat > notes <<E\ngit push\nE' "$F"
+expect_push 0 "push on another host" "ssh box 'git push'" "$F"
+expect_push 0 "git stash push" "git stash push -m wip" "$F"
+expect_push 2 "path that cannot be worked out" "for r in a b; do git -C $PP_TMPDIR_BASE/\$r push; done"
+if echo "$ERRORS" | grep -q 'literal path'; then
+  pass "pre-push: unknown path -> says to use a literal path"
+else
+  fail "pre-push: unknown path -> says to use a literal path" "stderr=$ERRORS"
+fi
+
+# A subdirectory pushes the whole repo, so the whole repo's tests must run
+PP_GIT_DIR="$PP_TMPDIR_BASE/gitrepo"
+_pp_make_python_project "$PP_GIT_DIR" $'def test_broken():\n    assert False'
+git -C "$PP_GIT_DIR" init -q
+expect_push 2 "push from a subdirectory of the repo" "git -C $PP_GIT_DIR/tests push"
+
+# A repo with its own .venv and no asdf version, where `python` does not run
+PP_VENV_DIR="$PP_TMPDIR_BASE/venv-only"
+_pp_make_python_project "$PP_VENV_DIR" $'def test_ok():\n    assert True'
+rm -f "$PP_VENV_DIR/.tool-versions"
+mkdir -p "$PP_VENV_DIR/.venv/bin" "$PP_TMPDIR_BASE/bin"
+printf '#!/bin/sh\nexit 126\n' > "$PP_TMPDIR_BASE/bin/python"
+printf '#!/bin/sh\nexit 0\n' > "$PP_VENV_DIR/.venv/bin/python"
+chmod +x "$PP_TMPDIR_BASE/bin/python" "$PP_VENV_DIR/.venv/bin/python"
+INPUT=$(jq -n --arg cmd "git push" --arg cwd "$PP_VENV_DIR" '{"tool_input": {"command": $cmd}, "cwd": $cwd}')
+run_hook "$PRE_PUSH" "$INPUT" PATH="$PP_TMPDIR_BASE/bin:$PATH"
+if [ "$EXIT_CODE" -eq 0 ]; then
+  pass "pre-push: broken python on PATH -> uses the repo's .venv"
+else
+  fail "pre-push: broken python on PATH -> uses the repo's .venv" "exit=$EXIT_CODE stderr=$ERRORS"
+fi
+
+# ---------------------------------------------------------------------------
+# pre-commit: every way of writing a commit
+# ---------------------------------------------------------------------------
+
+PC_MAIN="$PP_TMPDIR_BASE/on-main"
+PC_FEATURE="$PP_TMPDIR_BASE/on-feature"
+git init -q -b main "$PC_MAIN"
+git init -q -b feature "$PC_FEATURE"
+
+# expect_commit <exit code> <description> <command> [cwd]
+expect_commit() {
+  local expected="$1" name="$2" cmd="$3" cwd="${4:-$PC_FEATURE}"
+  INPUT=$(jq -n --arg cmd "$cmd" --arg cwd "$cwd" '{"tool_input": {"command": $cmd}, "cwd": $cwd}')
+  run_hook "$PRE_COMMIT" "$INPUT"
+  if [ "$EXIT_CODE" -eq "$expected" ]; then
+    pass "pre-commit: $name -> exit $expected"
+  else
+    fail "pre-commit: $name -> exit $expected" "got exit $EXIT_CODE stderr=$ERRORS"
+  fi
+}
+
+expect_commit 2 "git -C to a repo on main" "git -C $PC_MAIN commit -m 'Add x'"
+expect_commit 0 "git -C to a feature branch from main" "git -C $PC_FEATURE commit -m 'Add x'" "$PC_MAIN"
+expect_commit 2 "git -C checks the subject" "git -C $PC_FEATURE commit -m 'Added x'"
+expect_commit 2 "rtk git commit after git add" "rtk git add . && rtk git commit -m 'Added x'"
+expect_commit 0 "branch created in the same command" "git checkout -q -b fix && git commit -m 'Add x'" "$PC_MAIN"
+expect_commit 2 "switching to main in the same command" "git switch main && git commit -m 'Add x'"
+expect_commit 0 "subject comes from the commit, not another -m" "git tag -a v1 -m 'Tagged v1' && git commit -m 'Add x'"
+expect_commit 0 "later -m paragraphs are not the subject" "git commit -m 'Add x' -m 'Added a very long body line that goes well past fifty characters.'"
+expect_commit 2 "-am is checked" "git commit -am 'Added x'"
+expect_commit 2 "--message= is checked" "git commit --message='Added x'"
+expect_commit 0 "apostrophe inside a double-quoted subject" "git commit -m \"Fix the worker's crash\""
+expect_commit 0 "branch name from a variable the hook can't read" "git checkout -b \$(date +%s) && git commit -m 'Add x'" "$PC_MAIN"
+expect_commit 0 "message built by a command substitution" $'git commit -m "$(cat <<\'E\'\nAdded a (long) subject that nobody could check, as it is built by cat\nE\n)"'
+expect_commit 2 "commit in a loop over repos" "for r in a b; do git -C /x/\$r commit -m 'Add x'; done"
+expect_commit 0 "commit on another host" "ssh box \"git commit -m 'Added x'\"" "$PC_MAIN"
+
 rm -rf "$PP_TMPDIR_BASE"
 
 # ---------------------------------------------------------------------------
@@ -237,7 +347,7 @@ rm -rf "$PP_TMPDIR_BASE"
 # ---------------------------------------------------------------------------
 
 TMPDIR_BASE=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_BASE"' EXIT
+trap 'rm -rf "$TMPDIR_BASE" "$ERRORS_FILE"' EXIT
 
 # Test 14: cwd contains tasks/lessons.md -> stdout contains "additionalContext"
 # Only the immediate $cwd is checked; no parent-directory walk.

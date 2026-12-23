@@ -19,10 +19,11 @@ dev-ai-config/
 │   └── systematic-debugging/SKILL.md
 ├── scripts/
 │   └── setup-skills.sh              # Symlink installer for all CLIs
-├── hooks/                           # Tool-agnostic hook scripts (bash, jq required)
+├── hooks/                           # Tool-agnostic hook scripts (bash, jq, python3 required)
 │   ├── pre-run.sh                   # SessionStart: inject tasks/lessons.md
 │   ├── pre-commit.sh                # PreToolUse: validate commit message
 │   ├── pre-push.sh                  # PreToolUse: block push until tests are confirmed
+│   ├── git-calls.py                 # Shared: find git commits/pushes inside a shell command
 │   ├── track-session.sh             # Claude PostToolUse: collect session signals
 │   ├── post-session.sh              # Claude Stop: draft session-end updates
 │   ├── session-store.sh             # Shared helpers for session-scoped state
@@ -156,7 +157,7 @@ Hook scripts in `hooks/` enforce development rules from `CLI-HOOK-SPEC.md` at
 the tool level. Scripts are tool-agnostic — the same script runs on any CLI that
 supports hooks with a compatible stdin contract.
 
-**Prerequisites:** `bash`, `jq`
+**Prerequisites:** `bash`, `jq`, `python3`
 
 Session-end knowledge capture is currently **Claude-specific**, because
 `post-session.sh` shells out to `claude -p` to draft updates. The commit/push
@@ -169,9 +170,13 @@ and `tasks/lessons.md` hooks remain cross-CLI.
 | `pre-run.sh` | Session start | No | Injects `tasks/lessons.md` into context if present |
 | `pre-commit.sh` | Before bash tool | **Yes** | Blocks commits to `main`/`master`; validates subject ≤50 chars + imperative mood |
 | `pre-commit.sh` | Before bash tool | No (advisory) | Reminds to add Co-Authored-By if missing |
-| `pre-push.sh` | Before bash tool | **Yes** | Blocks push until tests are confirmed |
+| `pre-push.sh` | Before bash tool | **Yes** | Runs pytest in the repo being pushed (from its root) and blocks the push if it fails |
 | `track-session.sh` | After tool use | No | Records session signals for later review |
 | `post-session.sh` | Session stop | No | Drafts AGENTS/skill/journal updates from session signals |
+
+Both git hooks find commits and pushes however they are written: `git -C <path>`,
+`rtk git`, chained commands, after a `cd`, or inside `$(...)`, `bash -c` and bash
+heredocs. Each one is checked against the repo it acts on.
 
 ### CLI support
 
@@ -206,9 +211,11 @@ Scripts read JSON from stdin (provided natively by Claude Code and Gemini CLI):
 
 ### Known limitations
 
-- Commit message parsing supports `-m 'msg'` and `-m "msg"` forms only.
-  Does not handle ANSI-C `$'...'` quoting, `--message=`, or multiple `-m` flags.
-  Unparseable messages pass through (conservative).
+- Commit subjects are checked for `-m` and `--message`. Subjects from an editor,
+  a file (`-F`) or a command substitution pass through (conservative).
+- A commit or push is blocked when its repo can't be worked out, e.g. a path built
+  from a loop variable. Use a literal path. Commands run on another host over
+  `ssh`, and git calls inside scripts or aliases, are not seen.
 - `pre-run.sh` checks only `$cwd/tasks/lessons.md` — no parent directory walk.
 - Claude session capture stores state in session-scoped files derived from
   `transcript_path` and falls back to `cwd` when no transcript is available.
